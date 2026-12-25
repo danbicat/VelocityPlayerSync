@@ -171,7 +171,7 @@
 | `vps:proxy:{id}` | HASH | `instance`(부팅마다 랜덤 UUID), `startedAt`, `version` | 15초, 하트비트마다 갱신 |
 | `vps:players:{id}` | HASH | `uuid → JSON{name, server, joinedAt, vanished}` | 15초, 하트비트마다 갱신 |
 | `vps:lock:{uuid}` | STRING | 중복 접속 판정용 잠금 | 5초 |
-| `vps:vanish-last:{uuid}` | STRING | 마지막 버니시 상태 (재접속 직후 노출 방지) | 30일 |
+| `vps:vanish-last:{uuid}` | STRING | 마지막 버니시 상태 (재접속 직후 노출 방지) | 30일, 버니시인 채로 접속할 때마다 갱신 |
 | `vps:events` | Pub/Sub 채널 | `JOIN` / `QUIT` / `SWITCH` / `VANISH` / `PROXY_UP` / `PROXY_DOWN` / `KICK` | – |
 
 - 프록시 단위로 키를 나눈 이유: **프록시가 죽으면 TTL 만료만으로 그 프록시 플레이어가 한꺼번에 정리된다.**

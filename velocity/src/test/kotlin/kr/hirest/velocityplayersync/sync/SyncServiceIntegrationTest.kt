@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.slf4j.LoggerFactory
 import redis.clients.jedis.Jedis
 import redis.clients.jedis.JedisPubSub
+import redis.clients.jedis.params.SetParams
 import redis.embedded.RedisServer
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
@@ -185,6 +186,21 @@ class SyncServiceIntegrationTest {
         b.join("staff")
         assertEquals(true, b.registry.local(uuidOf("staff"))?.vanished, "재접속 직후에도 버니시로 봐야 합니다")
         eventually { a.registry.find("staff")?.vanished == true }
+    }
+
+    @Test
+    fun `logging in while vanished keeps the vanish state for another 30 days`() {
+        val a = node("a")
+        val key = "vpstest:vanish-last:${uuidOf("staff")}"
+        Jedis("127.0.0.1", port).use { redis ->
+            redis.set(key, "1", SetParams().ex(60)) // 처음 버니시한 지 30일이 다 되어 간다
+            a.join("staff")
+            assertEquals(true, a.registry.local(uuidOf("staff"))?.vanished)
+            assertTrue(redis.ttl(key) > SyncService.VANISH_LAST_TTL_SECONDS - 60, "ttl=${redis.ttl(key)}")
+
+            a.join("visible")
+            assertFalse(redis.exists("vpstest:vanish-last:${uuidOf("visible")}"), "버니시가 아니면 기록하지 않아야 합니다")
+        }
     }
 
     @Test

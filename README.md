@@ -147,7 +147,7 @@ TAB 의 `proxy-support.channel-name-suffix` 를 바꿨다면 `channel` 도 맞�
 | `vps:proxy:<id>` | 프록시 상태 (인스턴스, 시작 시각, 버전, 하트비트) |
 | `vps:players:<id>` | 접속자 (uuid → JSON) |
 | `vps:lock:<uuid>` | 중복 접속 판정 잠금 (5초) |
-| `vps:vanish-last:<uuid>` | 마지막 버니시 상태 (30일, 재접속 직후 노출 방지) |
+| `vps:vanish-last:<uuid>` | 마지막 버니시 상태 (30일, 버니시인 채로 접속할 때마다 갱신, 재접속 직후 노출 방지) |
 | `vps:tab-quit:<uuid>` | TAB 유령 정리를 한 프록시만 하도록 거는 잠금 (60초) |
 | `vps:events` | Pub/Sub 채널 |
 

@@ -178,6 +178,8 @@ class SyncService(
     private fun checkLogin(j: Jedis, uuid: UUID): LoginCheck {
         val vanishedLast = j.get(keys.vanishLast(uuid)) != null
         pendingLogins[uuid] = PendingLogin(vanishedLast, null, System.currentTimeMillis())
+        // 계속 버니시인 채로 드나들면 상태가 바뀌지 않아 [setVanished] 가 다시 쓰지 않는다. 접속할 때마다 기한을 늘린다.
+        if (vanishedLast) j.expire(keys.vanishLast(uuid), VANISH_LAST_TTL_SECONDS)
 
         val dup = config.duplicateLogin
         if (!dup.enabled || inConflict) return LoginCheck.Allowed
