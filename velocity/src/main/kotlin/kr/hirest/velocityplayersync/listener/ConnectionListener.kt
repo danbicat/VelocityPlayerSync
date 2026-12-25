@@ -30,8 +30,7 @@ class ConnectionListener(private val plugin: VelocityPlayerSync) {
 
     @Subscribe
     fun onPostLogin(event: PostLoginEvent) {
-        val player = event.player
-        plugin.runtime?.sync?.onJoin(player.uniqueId, player.username)
+        plugin.runtime?.sync?.let { plugin.addPlayer(it, event.player) }
     }
 
     @Subscribe
@@ -41,13 +40,7 @@ class ConnectionListener(private val plugin: VelocityPlayerSync) {
 
     @Subscribe
     fun onDisconnect(event: DisconnectEvent) {
-        val player = event.player
-        // 같은 프록시에 같은 계정이 다시 들어와 기존 접속이 끊긴 경우,
-        // 기존 접속의 DisconnectEvent 가 새 접속의 PostLoginEvent 보다 늦게 올 수 있다.
-        // 그때 지우면 새 접속까지 목록에서 사라지므로 건너뛴다.
-        val current = plugin.server.getPlayer(player.uniqueId).orElse(null)
-        if (current != null && current !== player) return
-        plugin.runtime?.sync?.onQuit(player.uniqueId)
+        plugin.runtime?.sync?.let { plugin.removePlayer(it, event.player) }
     }
 
     private companion object {

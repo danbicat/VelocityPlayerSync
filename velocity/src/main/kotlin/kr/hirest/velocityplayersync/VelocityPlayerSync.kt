@@ -5,6 +5,7 @@ import com.velocitypowered.api.event.Subscribe
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent
 import com.velocitypowered.api.plugin.annotation.DataDirectory
+import com.velocitypowered.api.proxy.Player
 import com.velocitypowered.api.proxy.ProxyServer
 import kr.hirest.velocityplayersync.command.VpsCommand
 import kr.hirest.velocityplayersync.config.ConfigException
@@ -93,8 +94,47 @@ class VelocityPlayerSync @Inject constructor(
         old?.stop(proxyStopping = false)
         // 멈춘 뒤에 읽어야 그 사이에 들어온 입장과 버니시 변경까지 이어받는다.
         val previous = old?.registry?.localPlayers()?.associateBy { it.uuid } ?: emptyMap()
-        runtime = createRuntime(previous, config, redis)
-        return runtime != null
+        val fresh = createRuntime(previous, config, redis)
+        runtime = fresh
+        if (fresh != null) catchUp(fresh.sync, old?.registry, previous)
+        return fresh != null
+    }
+
+    /**
+     * 새 runtime 이 접속자를 읽은 뒤 [runtime] 이 바뀌기 전까지의 이벤트는 이전 runtime 으로 가서 새 목록에 빠져 있다.
+     * 실제 접속 상태와 [old] 에 남은 변경을 새 목록에 반영한다.
+     */
+    private fun catchUp(sync: SyncService, old: PlayerRegistry?, previous: Map<UUID, GlobalPlayer>) {
+        // 목록을 먼저 읽어야 그 사이에 들어온 플레이어를 나간 것으로 보지 않는다.
+        val registered = sync.registry.localPlayers().map { it.uuid }.toSet()
+        val connected = server.allPlayers.associateBy { it.uniqueId }
+        (registered - connected.keys).filter { server.getPlayer(it).isEmpty }.forEach(sync::onQuit)
+        (connected - registered).values.forEach { player ->
+            addPlayer(sync, player, player.currentServer.map { it.serverInfo.name }.orElse(null))
+        }
+        for (player in old?.localPlayers().orEmpty()) {
+            val before = previous[player.uuid]
+            if (player.vanished != (before?.vanished ?: false)) sync.setVanished(player.uuid, player.vanished)
+            if (player.server != null && player.server != before?.server) sync.onServerSwitch(player.uuid, player.server)
+        }
+    }
+
+    /** 접속자를 목록에 넣는다. */
+    fun addPlayer(sync: SyncService, player: Player, currentServer: String? = null) {
+        sync.onJoin(player.uniqueId, player.username, currentServer)
+        // 이벤트는 스레드 풀에서 따로 실행되어, 바로 끊긴 접속의 DisconnectEvent 가 먼저 처리됐을 수 있다.
+        // 그 이벤트는 연결이 닫힌 뒤에 오므로, 여기서 아직 연결돼 있으면 퇴장은 반드시 나중에 처리된다.
+        if (!player.isActive) removePlayer(sync, player)
+    }
+
+    /** 접속자를 목록에서 뺀다. */
+    fun removePlayer(sync: SyncService, player: Player) {
+        // 같은 프록시에 같은 계정이 다시 들어와 기존 접속이 끊긴 경우,
+        // 기존 접속의 DisconnectEvent 가 새 접속의 PostLoginEvent 보다 늦게 올 수 있다.
+        // 그때 지우면 새 접속까지 목록에서 사라지므로 건너뛴다.
+        val current = server.getPlayer(player.uniqueId).orElse(null)
+        if (current != null && current !== player) return
+        sync.onQuit(player.uniqueId)
     }
 
     private fun createConnector(config: PluginConfig): RedisConnector? = try {
