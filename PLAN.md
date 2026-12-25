@@ -131,6 +131,7 @@
 - 이미 다른 프록시에 접속 중인 UUID로 접속하면 기존 접속을 끊거나(`KICK_OLD`, 기본값) 새 접속을 거부한다(`DENY_NEW`).
 - 기본값이 `KICK_OLD`인 이유: 바닐라와 같은 동작이고, 비정상으로 끊긴 유령 세션이 남아 있어도 플레이어가 다른 프록시로 바로 다시 들어올 수 있다.
 - 기존 접속 끊기는 Pub/Sub로 해당 프록시에 킥 요청을 보낸다.
+- 킥 요청이 유실되거나 Redis 오류로 확인을 건너뛰어 두 프록시에 함께 남은 계정은, 전체 동기화에서 두 번 연속 보이면 같은 규칙으로 한쪽을 끊는다. 접속 순서는 Redis 시각(`joinedAtRedis`)으로 비교한다.
 - 판정 시점은 `LoginEvent`(인증 후, 입장 전). 로컬 캐시가 아니라 **Redis에서 직접 확인**해서 캐시 지연으로 인한 누락을 막는다.
 - 두 프록시에 거의 동시에 들어오는 경우는 `SET vps:lock:{uuid} {proxyId} NX PX 5000`으로 한쪽만 통과시킨다.
 
@@ -169,7 +170,7 @@
 |---|---|---|---|
 | `vps:proxies` | SET | 등록된 proxyId 목록 | 없음 (정리는 아래 규칙으로) |
 | `vps:proxy:{id}` | HASH | `instance`(부팅마다 랜덤 UUID), `startedAt`, `version` | 15초, 하트비트마다 갱신 |
-| `vps:players:{id}` | HASH | `uuid → JSON{name, server, joinedAt, vanished}` | 15초, 하트비트마다 갱신 |
+| `vps:players:{id}` | HASH | `uuid → JSON{name, server, joinedAt, vanished, joinedAtRedis?}` | 15초, 하트비트마다 갱신 |
 | `vps:lock:{uuid}` | STRING | 중복 접속 판정용 잠금 | 5초 |
 | `vps:vanish-last:{uuid}` | STRING | 마지막 버니시 상태 (재접속 직후 노출 방지) | 30일, 버니시인 채로 접속할 때마다 갱신 |
 | `vps:events` | Pub/Sub 채널 | `JOIN` / `QUIT` / `SWITCH` / `VANISH` / `PROXY_UP` / `PROXY_DOWN` / `KICK` | – |
@@ -179,7 +180,7 @@
 
 ### 5.2 동기화 방식
 1. **실시간 반영**: 입장·퇴장·이동 시 자기 해시를 수정하고 `vps:events`로 발행 → 다른 프록시가 즉시 캐시에 반영한다.
-2. **정기 전체 동기화**(기본 10초): 모든 프록시의 `vps:players:*`를 파이프라인으로 읽어 캐시를 새로 만든다. Pub/Sub는 메시지가 유실될 수 있어서(재연결 중 등) 이 과정으로 어긋난 부분을 보정한다.
+2. **정기 전체 동기화**(기본 10초): 모든 프록시의 `vps:players:*`를 파이프라인으로 읽어 캐시를 새로 만든다. Pub/Sub는 메시지가 유실될 수 있어서(재연결 중 등) 이 과정으로 어긋난 부분을 보정한다. 구독 연결은 하트비트 간격으로 응답을 확인해, `proxy-timeout` 동안 응답이 없으면 다시 연결한다.
 3. **하트비트**(기본 5초): 자기 키의 TTL을 연장한다.
 
 ### 5.3 생명주기

@@ -1,6 +1,7 @@
 package kr.hirest.velocityplayersync.sync
 
 import kr.hirest.velocityplayersync.TAB_CHANNEL
+import kr.hirest.velocityplayersync.TcpRelay
 import kr.hirest.velocityplayersync.config.DuplicateLoginAction
 import kr.hirest.velocityplayersync.config.DuplicateLoginSettings
 import kr.hirest.velocityplayersync.eventually
@@ -39,14 +40,18 @@ class SyncServiceIntegrationTest {
         val id: String,
         duplicateLogin: DuplicateLoginSettings = DuplicateLoginSettings(true, DuplicateLoginAction.KICK_OLD),
         heartbeatMs: Long = 300,
+        redisPort: Int = port,
     ) {
-        val config = testConfig(id, port, duplicateLogin, heartbeatMs)
+        // 중계를 거치는 프록시는 멈춘 연결을 만난다. 실제 기본값(2s/15s)처럼 응답 대기를 proxy-timeout 보다 훨씬 짧게 잡는다.
+        val config = testConfig(id, redisPort, duplicateLogin, heartbeatMs, redisTimeoutMs = if (redisPort == port) 2000 else 200)
         val registry = PlayerRegistry(id)
         val connector = RedisConnector(config.redis)
         val kicked = CopyOnWriteArrayList<UUID>()
-        val service: SyncService = SyncService(config, registry, connector, LoggerFactory.getLogger("proxy-$id"), "test") { uuid ->
+        val kickMessages = CopyOnWriteArrayList<String>()
+        val service: SyncService = SyncService(config, registry, connector, LoggerFactory.getLogger("proxy-$id"), "test") { uuid, messageKey ->
             // Velocity 에서는 player.disconnect() → DisconnectEvent → onQuit 순서로 이어진다.
             kicked += uuid
+            kickMessages += messageKey
             service.onQuit(uuid)
         }
 
@@ -97,7 +102,8 @@ class SyncServiceIntegrationTest {
         id: String,
         duplicateLogin: DuplicateLoginSettings = DuplicateLoginSettings(true, DuplicateLoginAction.KICK_OLD),
         heartbeatMs: Long = 300,
-    ) = Node(id, duplicateLogin, heartbeatMs).also {
+        redisPort: Int = port,
+    ) = Node(id, duplicateLogin, heartbeatMs, redisPort).also {
             nodes += it
             it.service.start()
         }
@@ -135,7 +141,7 @@ class SyncServiceIntegrationTest {
         val base = testConfig("A", port)
         val config = base.copy(sync = base.sync.copy(fullResyncInterval = Duration.ofMillis(2500)))
         val connector = RedisConnector(config.redis)
-        val service = SyncService(config, PlayerRegistry("A"), connector, LoggerFactory.getLogger("proxy-A"), "test") {}
+        val service = SyncService(config, PlayerRegistry("A"), connector, LoggerFactory.getLogger("proxy-A"), "test") { _, _ -> }
         service.start()
         try {
             eventually { service.isHealthy() }
@@ -312,6 +318,94 @@ class SyncServiceIntegrationTest {
         b.service.onJoin(uuidOf("Steve"), "Steve")
         eventually { a.registry.find("Steve")?.proxyId == "b" }
         assertEquals(1, a.count())
+    }
+
+    @Test
+    fun `a subscription that died silently is noticed, so KICK works again`() = TcpRelay(port).use { relay ->
+        val a = node("a", redisPort = relay.port)
+        val b = node("b")
+        a.join("Steve")
+        eventually { b.count() == 1 }
+
+        relay.freeze()
+        // Redis 는 a 의 멈춘 구독을 아직 붙어 있는 것으로 센다: b + 멈춘 a + 다시 연결한 a
+        fun subscribers() = Jedis("127.0.0.1", port).use { it.pubsubNumSub("vpstest:events")["vpstest:events"] }
+        eventually(timeoutMs = 10_000, message = { "a 가 구독을 다시 연결하지 않았습니다" }) { subscribers() == 3L }
+        eventually { a.service.isHealthy() && b.count() == 1 }
+
+        // b 에 들어가지는 않으므로 a 가 끊는다면 KICK 을 받은 것이다.
+        // (a 의 연결 풀에 멈춘 연결이 더 남아 있으면 Redis 반영은 늦을 수 있어 걸린 시간은 보지 않는다)
+        assertEquals(LoginCheck.Allowed, b.service.checkLogin(uuidOf("Steve")))
+        assertEquals(listOf(uuidOf("Steve")), a.kicked)
+        assertEquals(3L, subscribers(), "읽지 않는 구독이 남으면 안 됩니다")
+    }
+
+    @Test
+    fun `an idle subscription is not reconnected`() {
+        node("a")
+        Jedis("127.0.0.1", port).use { redis ->
+            fun subscriber() = redis.clientList().lines().filter { " sub=1 " in it }.map { it.substringBefore(' ') }
+            eventually { subscriber().size == 1 }
+            val first = subscriber()
+            Thread.sleep(3500) // proxy-timeout(1500ms)의 두 배 넘게 아무 메시지도 없다
+            assertEquals(first, subscriber())
+        }
+    }
+
+    @Test
+    fun `a KICK lost to a dead subscription still ends with one session`(): Unit = TcpRelay(port).use { relay ->
+        val a = node("a", redisPort = relay.port)
+        val b = node("b")
+        a.join("Steve")
+        eventually { b.count() == 1 }
+
+        relay.freeze()
+        b.join("Steve")
+        eventually(timeoutMs = 15_000, message = { "a=${a.kicked} b=${b.kicked}" }) { a.kicked.toList() == listOf(uuidOf("Steve")) }
+        Thread.sleep(1500)
+        assertTrue(b.kicked.isEmpty(), "새 접속은 남아야 합니다")
+        assertEquals("Steve", b.registry.local(uuidOf("Steve"))?.name)
+    }
+
+    @Test
+    fun `an account online on two proxies is resolved by the configured action`() {
+        val results = listOf(
+            DuplicateLoginSettings(true, DuplicateLoginAction.KICK_OLD),
+            DuplicateLoginSettings(true, DuplicateLoginAction.DENY_NEW),
+            DuplicateLoginSettings(false, DuplicateLoginAction.KICK_OLD),
+        ).mapIndexed { i, settings ->
+            val older = node("older$i", settings)
+            val newer = node("newer$i", settings)
+            // 접속 확인이 Redis 오류로 생략된 상황과 같다.
+            older.service.onJoin(uuidOf("p$i"), "p$i")
+            Thread.sleep(50)
+            newer.service.onJoin(uuidOf("p$i"), "p$i")
+            older to newer
+        }
+        Thread.sleep(4000)
+        val kicks = results.map { (older, newer) -> older.kicked.size to newer.kicked.size }
+        assertEquals(listOf(1 to 0, 0 to 1, 0 to 0), kicks)
+        assertEquals(listOf("kicked-logged-in-elsewhere"), results[0].first.kickMessages)
+        assertEquals(listOf("duplicate-login"), results[1].second.kickMessages)
+    }
+
+    @Test
+    fun `join times are shared in Redis time, also for players who joined before Redis was reachable`() {
+        val a = Node("a").also { nodes += it }
+        a.service.onJoin(uuidOf("early"), "early") // 아직 Redis 시계를 모른다
+        a.service.start()
+        eventually { a.registry.local(uuidOf("early"))?.joinedAtRedis != null }
+        a.join("late")
+        Jedis("127.0.0.1", port).use { redis ->
+            val now = redis.time()[0].toLong() * 1000
+            listOf("early", "late").forEach { name ->
+                eventually(message = { "$name 의 시각이 없습니다" }) {
+                    val shared = redis.hget("vpstest:players:a", uuidOf(name).toString())
+                        ?.let { SyncCodec.decodePlayer("a", uuidOf(name).toString(), it) }?.joinedAtRedis
+                    shared != null && shared in now - 5000..now + 5000
+                }
+            }
+        }
     }
 
     @Test

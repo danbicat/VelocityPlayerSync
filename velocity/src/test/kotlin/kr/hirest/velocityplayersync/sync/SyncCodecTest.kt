@@ -10,7 +10,7 @@ class SyncCodecTest {
 
     @Test
     fun `player JSON round trip keeps every field`() {
-        val original = player("Steve", "proxy-a", server = "lobby", vanished = true, joinedAt = 12345L)
+        val original = player("Steve", "proxy-a", server = "lobby", vanished = true, joinedAt = 12345L).copy(joinedAtRedis = 23456L)
         val json = SyncCodec.encodePlayer(original)
         assertEquals(original, SyncCodec.decodePlayer("proxy-a", original.uuid.toString(), json))
     }
@@ -19,6 +19,12 @@ class SyncCodecTest {
     fun `player without server decodes to null server`() {
         val original = player("Alex", "proxy-b")
         assertEquals(original, SyncCodec.decodePlayer("proxy-b", original.uuid.toString(), SyncCodec.encodePlayer(original)))
+    }
+
+    @Test
+    fun `player from an older version has no Redis join time`() {
+        val json = """{"name":"Steve","server":"lobby","joinedAt":1000,"vanished":false}"""
+        assertEquals(player("Steve", "old", "lobby"), SyncCodec.decodePlayer("old", uuidOf("Steve").toString(), json))
     }
 
     @Test

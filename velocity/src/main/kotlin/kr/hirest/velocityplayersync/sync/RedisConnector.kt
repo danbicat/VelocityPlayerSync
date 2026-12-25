@@ -47,13 +47,18 @@ class RedisConnector(private val settings: RedisSettings) : AutoCloseable {
 
     fun <T> use(block: (Jedis) -> T): T = pool.resource.use(block)
 
-    /** Pub/Sub 전용 연결. 구독 중에는 응답을 무기한 기다려야 하므로 읽기 타임아웃이 없다. */
-    fun openSubscriber(): Jedis = Jedis(address, clientConfig(socketTimeoutMs = 0))
+    /**
+     * Pub/Sub 전용 연결. 구독 중에 [idleTimeoutMs] 동안 아무것도 받지 못하면 끊긴 것으로 보고 예외를 던진다.
+     * 호출하는 쪽이 그보다 자주 Redis 의 응답을 끌어내야 한다.
+     */
+    fun openSubscriber(idleTimeoutMs: Int): Jedis =
+        Jedis(address, clientConfig(socketTimeoutMs = settings.timeoutMs, blockingTimeoutMs = idleTimeoutMs))
 
-    private fun clientConfig(socketTimeoutMs: Int): JedisClientConfig =
+    private fun clientConfig(socketTimeoutMs: Int, blockingTimeoutMs: Int = 0): JedisClientConfig =
         DefaultJedisClientConfig.builder()
             .connectionTimeoutMillis(settings.timeoutMs)
             .socketTimeoutMillis(socketTimeoutMs)
+            .blockingSocketTimeoutMillis(blockingTimeoutMs)
             .user(JedisURIHelper.getUser(uri))
             .password(JedisURIHelper.getPassword(uri))
             .database(if (JedisURIHelper.hasDbIndex(uri)) JedisURIHelper.getDBIndex(uri) else 0)

@@ -30,7 +30,8 @@ sealed interface LoginCheck {
  * 스레드
  * - VPS-Writer     : 이 프록시 상태 쓰기 전부(하트비트, 입장/퇴장 반영). 한 스레드라 순서가 보장된다.
  * - VPS-Reader     : 다른 프록시 목록 전체 동기화
- * - VPS-Subscriber : Pub/Sub 수신. 끊기면 다시 연결한다.
+ * - VPS-Subscriber : Pub/Sub 수신. 끊기거나 조용히 멈추면 다시 연결한다.
+ * - VPS-Probe      : 구독 연결이 살아 있는지 확인. 다른 스레드가 Redis 를 기다리느라 늦어져도 제때 보내야 해서 따로 둔다.
  */
 class SyncService(
     private val config: PluginConfig,
@@ -38,8 +39,8 @@ class SyncService(
     private val redis: RedisConnector,
     private val logger: Logger,
     private val pluginVersion: String,
-    /** 다른 프록시가 중복 접속 때문에 이 프록시의 플레이어를 끊어 달라고 요청했을 때 */
-    private val kickHandler: (UUID) -> Unit,
+    /** 중복 접속 때문에 이 프록시의 플레이어를 끊어야 할 때. 두 번째 값은 보여줄 메시지의 config.yml messages 키 */
+    private val kickHandler: (UUID, String) -> Unit,
 ) {
     val proxyId: String = config.proxyId
     val instanceId: String = UUID.randomUUID().toString()
@@ -58,10 +59,16 @@ class SyncService(
 
     private val writer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("VPS-Writer"))
     private val reader: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("VPS-Reader"))
+    private val prober: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("VPS-Probe"))
     private var subscriberThread: Thread? = null
 
     @Volatile private var subscriberConnection: Jedis? = null
+
+    /** 구독이 확인된 뒤부터 그 연결을 닫기 전까지만 값이 있다. */
     @Volatile private var pubSub: JedisPubSub? = null
+
+    /** 닫힌 연결에 명령을 보내면 Jedis 가 아무도 읽지 않는 새 연결을 만들므로, [pubSub] 에 보내는 일과 비우는 일을 겹치지 않게 한다. */
+    private val pubSubLock = Any()
 
     @Volatile private var running = false
 
@@ -79,8 +86,8 @@ class SyncService(
      */
     @Volatile private var lastRedisTroubleAt = 0L
 
-    /** Redis 서버 시계 - 이 프록시 시계 (밀리초) */
-    @Volatile private var redisClockOffset = 0L
+    /** Redis 서버 시계 - 이 프록시 시계 (밀리초). 아직 Redis 시각을 읽지 못했으면 null. */
+    @Volatile private var redisClockOffset: Long? = null
 
     /** 같은 proxy-id 를 쓰는 다른 프록시가 살아 있어서 이 프록시가 쓰기를 멈춘 상태 */
     @Volatile var inConflict = false
@@ -93,11 +100,15 @@ class SyncService(
     private val pendingLogins = ConcurrentHashMap<UUID, PendingLogin>()
     private val failureLog = FailureLog(logger)
 
+    /** VPS-Reader 에서만 쓴다. */
+    private val duplicateSessions = DuplicateSessions(config.duplicateLogin.action)
+
     // ─── 생명주기 ────────────────────────────────────────────────
 
     fun start() {
         running = true
         startSubscriber()
+        prober.scheduleWithFixedDelay(::probeSubscription, heartbeatMs, heartbeatMs, TimeUnit.MILLISECONDS)
         writer.scheduleWithFixedDelay(::heartbeat, 0, heartbeatMs, TimeUnit.MILLISECONDS)
         reader.scheduleWithFixedDelay(::resync, 0, resyncMs, TimeUnit.MILLISECONDS)
     }
@@ -111,7 +122,11 @@ class SyncService(
         if (!running) return
         running = false
 
-        runCatching { pubSub?.unsubscribe() }
+        prober.shutdownNow()
+        synchronized(pubSubLock) {
+            runCatching { pubSub?.unsubscribe() }
+            pubSub = null
+        }
         runCatching { subscriberConnection?.close() }
         reader.shutdownNow()
 
@@ -149,7 +164,7 @@ class SyncService(
         registry.proxies(PlayerRegistry.ProxyMeta(startedAt, lastSelfHeartbeat, pluginVersion))
 
     /** 지금의 Redis 서버 시각 추정값. 하트비트 시각과 비교할 때 쓴다. */
-    fun estimatedRedisNow(): Long = System.currentTimeMillis() + redisClockOffset
+    fun estimatedRedisNow(): Long = System.currentTimeMillis() + (redisClockOffset ?: 0L)
 
     /** Redis 왕복 시간(밀리초). 실패하면 null. 호출한 스레드를 막는다. */
     fun measureLatencyMs(): Long? = runCatching {
@@ -215,7 +230,8 @@ class SyncService(
     fun onJoin(uuid: UUID, name: String, server: String? = null) {
         val pending = pendingLogins.remove(uuid)
         val vanished = pending?.vanished ?: registry.local(uuid)?.vanished ?: false
-        registry.putLocal(GlobalPlayer(uuid, name, proxyId, server, System.currentTimeMillis(), vanished))
+        val now = System.currentTimeMillis()
+        registry.putLocal(GlobalPlayer(uuid, name, proxyId, server, now, vanished, redisClockOffset?.let { now + it }))
         submitPlayerSync(uuid, MessageType.JOIN) { p ->
             // 등록을 마친 뒤에 잠금을 풀어야 다른 프록시가 이 접속을 확실히 본다.
             pending?.lockValue?.let { releaseLock(p, uuid, it) }
@@ -292,7 +308,9 @@ class SyncService(
         try {
             redis.use { j ->
                 val now = redisTimeMillis(j)
-                redisClockOffset = now - System.currentTimeMillis()
+                val clockOffset = now - System.currentTimeMillis()
+                redisClockOffset = clockOffset
+                fillJoinTimes(clockOffset)
                 val proxyKey = keys.proxy(proxyId)
                 val (owner, ownerHeartbeat) = j.hmget(proxyKey, "instance", "heartbeat")
                 // 살아 있는 동안 자기 키가 사라졌다 = Redis 재시작·데이터 유실(또는 긴 멈춤)
@@ -320,6 +338,15 @@ class SyncService(
             dirty = true
             markRedisTrouble()
             failureLog.fail("Redis 하트비트에 실패했습니다", e)
+        }
+    }
+
+    /** Redis 시각을 알기 전에 등록된 플레이어의 [GlobalPlayer.joinedAtRedis] 를 채운다. */
+    private fun fillJoinTimes(clockOffset: Long) {
+        for (player in registry.localPlayers()) {
+            if (player.joinedAtRedis != null) continue
+            registry.updateLocal(player.uuid) { it.copy(joinedAtRedis = it.joinedAtRedis ?: (it.joinedAt + clockOffset)) }
+            dirty = true
         }
     }
 
@@ -393,6 +420,7 @@ class SyncService(
     private fun resync() {
         if (!running) return
         val readStarted = System.nanoTime()
+        val remotes = ArrayList<DuplicateSessions.Remote>()
         try {
             redis.use { j ->
                 val others = j.smembers(keys.proxies).filter { it != proxyId }
@@ -420,6 +448,7 @@ class SyncService(
                         lastHeartbeat = meta["heartbeat"]?.toLongOrNull() ?: 0L,
                         version = meta["version"] ?: "?",
                     )
+                    players.mapTo(remotes) { DuplicateSessions.Remote(it, proxyMeta.lastHeartbeat) }
                     registry.replaceProxy(id, players, proxyMeta, readStarted)?.let(silentlyRemoved::addAll)
                 }
                 silentlyRemoved += registry.retainProxies(alive, readStarted)
@@ -427,10 +456,30 @@ class SyncService(
                 if (silentlyRemoved.isNotEmpty() && config.tabGhostCleanup.enabled) cleanTabGhosts(j, silentlyRemoved)
             }
             lastResyncOkAt = System.currentTimeMillis()
+            if (config.duplicateLogin.enabled) endDuplicateSessions(remotes)
         } catch (e: Exception) {
             markRedisTrouble()
             failureLog.fail("Redis 에서 접속자 목록을 읽지 못했습니다", e)
         }
+    }
+
+    /**
+     * KICK 이 전달되지 않았거나 Redis 오류로 접속 확인을 건너뛰어 두 프록시에 함께 남은 계정을 정리한다.
+     * 접속할 때와 같은 규칙으로, KICK_OLD 면 먼저 들어온 쪽이, DENY_NEW 면 나중에 들어온 쪽이 끊긴다.
+     */
+    private fun endDuplicateSessions(remotes: List<DuplicateSessions.Remote>) {
+        val messageKey = when (config.duplicateLogin.action) {
+            DuplicateLoginAction.KICK_OLD -> KICKED_MESSAGE_KEY
+            DuplicateLoginAction.DENY_NEW -> "duplicate-login"
+        }
+        for (player in duplicateSessions.confirm(registry::local, if (inConflict) emptyList() else remotes)) {
+            logger.warn("{} 이(가) 다른 프록시에도 접속해 있어 이 프록시의 접속을 끊습니다.", player.name)
+            kick(player.uuid, messageKey)
+        }
+    }
+
+    private fun kick(uuid: UUID, messageKey: String) {
+        runCatching { kickHandler(uuid, messageKey) }.onFailure { logger.warn("중복 접속 플레이어를 끊지 못했습니다: {}", it.message) }
     }
 
     /**
@@ -480,10 +529,15 @@ class SyncService(
             var backoffMs = 1000L
             while (running) {
                 try {
-                    redis.openSubscriber().use { connection ->
+                    redis.openSubscriber(idleTimeoutMs = timeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).use { connection ->
                         subscriberConnection = connection
                         val listener = object : JedisPubSub() {
+                            private var confirmed = false
+
                             override fun onSubscribe(channel: String, subscribedChannels: Int) {
+                                if (confirmed) return // probeSubscription 의 응답
+                                confirmed = true
+                                pubSub = this
                                 backoffMs = 1000L
                                 // 끊겨 있던 동안 놓친 메시지를 보충한다.
                                 scheduleResync(0)
@@ -493,23 +547,37 @@ class SyncService(
                                 handleMessage(message)
                             }
                         }
-                        pubSub = listener
-                        if (running) connection.subscribe(listener, keys.events)
+                        try {
+                            if (running) connection.subscribe(listener, keys.events)
+                        } finally {
+                            synchronized(pubSubLock) { pubSub = null }
+                        }
                     }
                 } catch (e: Exception) {
                     if (!running) break
                     markRedisTrouble()
                     failureLog.fail("Redis 구독이 끊겼습니다. ${backoffMs / 1000}초 뒤 다시 연결합니다", e)
                     runCatching { Thread.sleep(backoffMs) }
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                    backoffMs = (backoffMs * 2).coerceAtMost(SUBSCRIBER_BACKOFF_MAX_MS)
                 } finally {
                     subscriberConnection = null
-                    pubSub = null
                 }
             }
         }, "VPS-Subscriber").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    /**
+     * 구독 연결이 살아 있으면 응답이 오게 한다. 연결이 신호 없이 죽으면 읽기만 하는 쪽은 영영 모르므로,
+     * 응답이 [timeoutMs] 동안 없으면 구독 스레드의 읽기가 시간 초과로 끝나 다시 연결한다.
+     *
+     * JedisPubSub.ping() 은 RESP2 에서 보낼 때마다 내부 대기열에 항목을 남겨 계속 쌓이므로, 같은 채널을 다시 구독한다.
+     */
+    private fun probeSubscription() {
+        synchronized(pubSubLock) {
+            runCatching { pubSub?.subscribe(keys.events) }
         }
     }
 
@@ -525,7 +593,7 @@ class SyncService(
             MessageType.KICK -> {
                 val uuid = msg.uuid ?: return
                 if (msg.target == proxyId && registry.local(uuid) != null) {
-                    runCatching { kickHandler(uuid) }.onFailure { logger.warn("중복 접속 플레이어를 끊지 못했습니다: {}", it.message) }
+                    kick(uuid, KICKED_MESSAGE_KEY)
                 }
             }
         }
@@ -570,6 +638,8 @@ class SyncService(
         const val RESYNC_AFTER_PROXY_UP_MS = 500L
         const val VANISH_LAST_TTL_SECONDS = 30L * 24 * 60 * 60
         const val TAB_QUIT_LOCK_MS = 60_000L
+        const val SUBSCRIBER_BACKOFF_MAX_MS = 5_000L
+        private const val KICKED_MESSAGE_KEY = "kicked-logged-in-elsewhere"
 
         /** 내가 건 잠금일 때만 푼다. */
         private const val RELEASE_LOCK_SCRIPT =

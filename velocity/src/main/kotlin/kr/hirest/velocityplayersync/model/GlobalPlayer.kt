@@ -11,6 +11,11 @@ data class GlobalPlayer(
     val server: String?,
     val joinedAt: Long,
     val vanished: Boolean,
+    /**
+     * [joinedAt] 을 Redis 서버 시간으로 나타낸 값. 시계가 다른 프록시끼리 접속 순서를 비교할 때 쓴다.
+     * Redis 시각을 아직 모르거나 이 값을 보내지 않는 이전 버전 프록시의 플레이어면 null.
+     */
+    val joinedAtRedis: Long? = null,
 )
 
 /** Redis 에 등록된 프록시 한 대의 상태. */

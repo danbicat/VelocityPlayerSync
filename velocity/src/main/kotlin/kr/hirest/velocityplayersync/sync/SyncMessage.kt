@@ -84,6 +84,7 @@ object SyncCodec {
         player.server?.let { addProperty("server", it) }
         addProperty("joinedAt", player.joinedAt)
         addProperty("vanished", player.vanished)
+        player.joinedAtRedis?.let { addProperty("joinedAtRedis", it) }
     }
 
     private fun playerFrom(proxyId: String, uuid: UUID, json: JsonObject) = GlobalPlayer(
@@ -93,5 +94,6 @@ object SyncCodec {
         server = json.get("server")?.takeUnless { it.isJsonNull }?.asString,
         joinedAt = json.get("joinedAt")?.asLong ?: 0L,
         vanished = json.get("vanished")?.asBoolean ?: false,
+        joinedAtRedis = json.get("joinedAtRedis")?.asLong,
     )
 }

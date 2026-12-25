@@ -169,8 +169,8 @@ class VelocityPlayerSync @Inject constructor(
         }
 
         val messages = Messages(config.messages)
-        val sync = SyncService(config, registry, redis, logger, version) { uuid ->
-            server.getPlayer(uuid).ifPresent { it.disconnect(messages.get("kicked-logged-in-elsewhere")) }
+        val sync = SyncService(config, registry, redis, logger, version) { uuid, messageKey ->
+            server.getPlayer(uuid).ifPresent { it.disconnect(messages.get(messageKey)) }
         }
         sync.start()
         logger.info("proxy-id '{}' 로 동기화를 시작합니다. (key-prefix: {})", config.proxyId, config.redis.keyPrefix)
