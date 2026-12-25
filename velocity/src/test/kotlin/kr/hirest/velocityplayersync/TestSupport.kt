@@ -48,18 +48,27 @@ fun uuidOf(name: String): UUID = UUID.nameUUIDFromBytes("test:$name".toByteArray
 
 /**
  * Redis 앞에 두는 TCP 중계. [freeze] 하면 그때까지의 연결은 끊김 신호 없이 조용히 멈추고, 새 연결은 정상으로 동작한다
- * (Redis 호스트 강제 재부팅이나 경로 단절 뒤의 상태).
+ * (Redis 호스트 강제 재부팅이나 경로 단절 뒤의 상태). [cut] 이 true 인 동안은 새 연결도 되지 않는다.
  */
 class TcpRelay(private val targetPort: Int) : AutoCloseable {
     private val server = ServerSocket(0)
     private val sockets = CopyOnWriteArrayList<Socket>()
     @Volatile private var generation = 0
+    @Volatile var cut = false
+        set(value) {
+            field = value
+            if (value) freeze()
+        }
     val port: Int get() = server.localPort
 
     init {
         background {
             while (true) {
                 val client = server.accept()
+                if (cut) {
+                    client.close()
+                    continue
+                }
                 val target = Socket("127.0.0.1", targetPort)
                 sockets += listOf(client, target)
                 val mine = generation

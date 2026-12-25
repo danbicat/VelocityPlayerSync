@@ -39,6 +39,7 @@ class SyncService(
     private val redis: RedisConnector,
     private val logger: Logger,
     private val pluginVersion: String,
+    private val tabReloadDelayMs: Long = TAB_RELOAD_DELAY_MS,
     /** 중복 접속 때문에 이 프록시의 플레이어를 끊어야 할 때. 두 번째 값은 보여줄 메시지의 config.yml messages 키 */
     private val kickHandler: (UUID, String) -> Unit,
 ) {
@@ -82,9 +83,15 @@ class SyncService(
 
     /**
      * 마지막으로 Redis 문제(연결 실패, 데이터 유실, 구독 끊김)를 겪은 시각.
-     * 그 직후에는 다른 프록시가 사라져 보여도 Redis 쪽 문제일 수 있어 TAB 유령 정리를 하지 않는다.
+     * 그 직후에는 다른 프록시가 사라져 보여도 Redis 쪽 문제일 수 있어 TAB 유령 정리를 미룬다.
      */
     @Volatile private var lastRedisTroubleAt = 0L
+
+    /** 퇴장 알림 없이 사라져 TAB 에서 지울 플레이어. 정리를 미룬 동안 모아 둔다. VPS-Reader 에서만 쓴다. */
+    private val pendingTabQuits = LinkedHashSet<UUID>()
+
+    /** TAB 에 접속자를 다시 알려 달라고 요청할 시각(System.nanoTime). 요청할 일이 없으면 null. VPS-Writer 에서만 쓴다. */
+    private var tabReloadAt: Long? = null
 
     /** Redis 서버 시계 - 이 프록시 시계 (밀리초). 아직 Redis 시각을 읽지 못했으면 null. */
     @Volatile private var redisClockOffset: Long? = null
@@ -314,7 +321,10 @@ class SyncService(
                 val proxyKey = keys.proxy(proxyId)
                 val (owner, ownerHeartbeat) = j.hmget(proxyKey, "instance", "heartbeat")
                 // 살아 있는 동안 자기 키가 사라졌다 = Redis 재시작·데이터 유실(또는 긴 멈춤)
-                if (owner == null && lastSelfHeartbeat != 0L) markRedisTrouble()
+                if (owner == null && lastSelfHeartbeat != 0L) {
+                    markRedisTrouble()
+                    scheduleTabReload()
+                }
 
                 if (owner != null && owner != instanceId) {
                     val age = now - (ownerHeartbeat?.toLongOrNull() ?: 0L)
@@ -332,6 +342,7 @@ class SyncService(
                 if (dirty || owner != instanceId) writeFullState(j, now) else touch(j, now)
                 lastSelfHeartbeat = now
                 cleanupPendingLogins()
+                requestTabReloadIfDue(j)
             }
             failureLog.recovered("Redis 연결이 복구되었습니다.")
         } catch (e: Exception) {
@@ -339,6 +350,23 @@ class SyncService(
             markRedisTrouble()
             failureLog.fail("Redis 하트비트에 실패했습니다", e)
         }
+    }
+
+    /**
+     * 이 프록시의 키가 만료됐다면 다른 프록시는 이 프록시가 꺼진 것으로 보고 여기 접속자를 TAB 에서 지웠을 수 있다.
+     * TAB 은 한번 지운 플레이어를 스스로 되살리지 않으므로, 연결이 돌아온 뒤 다시 알리게 한다.
+     * 기다리는 동안 또 끊기면 시각만 미뤄져 한 번만 요청한다.
+     */
+    private fun scheduleTabReload() {
+        if (config.tabGhostCleanup.enabled) tabReloadAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tabReloadDelayMs)
+    }
+
+    private fun requestTabReloadIfDue(j: Jedis) {
+        val at = tabReloadAt ?: return
+        if (System.nanoTime() - at < 0) return
+        j.publish(config.tabGhostCleanup.channel, TabGhostCleaner.loadRequest())
+        tabReloadAt = null
+        logger.info("Redis 연결이 끊겼던 동안 TAB 탭리스트에서 빠졌을 수 있는 플레이어를 다시 알리도록 TAB 에 요청했습니다.")
     }
 
     /** Redis 시각을 알기 전에 등록된 플레이어의 [GlobalPlayer.joinedAtRedis] 를 채운다. */
@@ -452,8 +480,9 @@ class SyncService(
                     registry.replaceProxy(id, players, proxyMeta, readStarted)?.let(silentlyRemoved::addAll)
                 }
                 silentlyRemoved += registry.retainProxies(alive, readStarted)
+                // 목록은 이미 바뀌어 다음 동기화에서는 알 수 없으므로, Redis 를 더 쓰기 전에 넘긴다.
+                if (config.tabGhostCleanup.enabled) cleanTabGhosts(j, silentlyRemoved)
                 if (dead.isNotEmpty()) j.srem(keys.proxies, *dead.toTypedArray())
-                if (silentlyRemoved.isNotEmpty() && config.tabGhostCleanup.enabled) cleanTabGhosts(j, silentlyRemoved)
             }
             lastResyncOkAt = System.currentTimeMillis()
             if (config.duplicateLogin.enabled) endDuplicateSessions(remotes)
@@ -487,20 +516,31 @@ class SyncService(
      * 여러 프록시가 동시에 알아채도 플레이어마다 한 프록시만 보내도록 잠금을 건다.
      */
     private fun cleanTabGhosts(j: Jedis, removed: List<GlobalPlayer>) {
+        val added = removed.count { pendingTabQuits.size < MAX_PENDING_TAB_QUITS && pendingTabQuits.add(it.uuid) }
+        if (pendingTabQuits.isEmpty()) return
         // Redis 가 재시작됐거나 이 프록시의 연결이 불안정했다면, 다른 프록시가 사라져 보이는 건
-        // 그 프록시가 아직 자기 정보를 다시 쓰지 못했기 때문일 수 있다. 살아 있는 플레이어를 지우면 안 되므로 건너뛴다.
+        // 그 프록시가 아직 자기 정보를 다시 쓰지 못했기 때문일 수 있다. 살아 있는 플레이어를 지우면 안 되므로 안정된 뒤로 미룬다.
         if (System.currentTimeMillis() - lastRedisTroubleAt < timeoutMs * 2) {
-            logger.info("최근 Redis 연결이 불안정해, 사라진 플레이어 {}명의 TAB 정리는 건너뜁니다.", removed.size)
+            if (added > 0) logger.info("최근 Redis 연결이 불안정해, 사라진 플레이어 {}명의 TAB 정리를 미룹니다.", added)
             return
         }
-        // 그새 다른 프록시로 다시 들어온 플레이어는 건드리지 않는다.
-        val targets = removed.map { it.uuid }.distinct().filter { registry.find(it) == null }
-        if (targets.isEmpty()) return
+        // 그새 돌아왔거나 다른 프록시로 다시 들어온 플레이어는 건드리지 않는다.
+        val online = registry.all(includeVanished = true).mapTo(HashSet()) { it.uuid }
+        val targets = pendingTabQuits.filter { it !in online }
+        if (targets.isNotEmpty()) sendTabQuits(j, targets)
+        // 도중에 실패하면 여기까지 오지 않아 다음 동기화에서 다시 시도한다.
+        pendingTabQuits.clear()
+    }
 
+    private fun sendTabQuits(j: Jedis, targets: List<UUID>) {
         val locking = j.pipelined()
-        val locks = targets.map { it to locking.set(keys.tabQuit(it), proxyId, SetParams().nx().px(TAB_QUIT_LOCK_MS)) }
+        val holders = targets.map { uuid ->
+            locking.set(keys.tabQuit(uuid), proxyId, SetParams().nx().px(TAB_QUIT_LOCK_MS))
+            uuid to locking.get(keys.tabQuit(uuid))
+        }
         locking.sync()
-        val mine = locks.filter { it.second.get() != null }.map { it.first }
+        // 잠금만 걸고 알리지 못한 채 다시 시도하는 경우에도 이어서 보내도록, 새로 걸었는지가 아니라 누가 걸었는지를 본다.
+        val mine = holders.filter { it.second.get() == proxyId }.map { it.first }
         if (mine.isEmpty()) return
 
         val publishing = j.pipelined()
@@ -638,6 +678,10 @@ class SyncService(
         const val RESYNC_AFTER_PROXY_UP_MS = 500L
         const val VANISH_LAST_TTL_SECONDS = 30L * 24 * 60 * 60
         const val TAB_QUIT_LOCK_MS = 60_000L
+        const val MAX_PENDING_TAB_QUITS = 5_000
+
+        /** 끊겼던 프록시의 TAB 도 Redis 에 다시 연결돼 있어야 요청을 받는다. TAB 은 8초마다 재연결한다. */
+        const val TAB_RELOAD_DELAY_MS = 10_000L
         const val SUBSCRIBER_BACKOFF_MAX_MS = 5_000L
         private const val KICKED_MESSAGE_KEY = "kicked-logged-in-elsewhere"
 

@@ -37,6 +37,17 @@ class TabGhostCleanerTest {
     }
 
     @Test
+    fun `LoadRequest message is only the sender and the action, as TAB 6_2_0 writes it`() {
+        val outer = DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(TabGhostCleaner.loadRequest())))
+        outer.readInt() // 메시지 ID
+        assertEquals(1, outer.readInt(), "줄 수")
+        val inner = DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(outer.readUTF())))
+        inner.readUTF() // 보낸 프록시
+        assertEquals("LoadRequest", inner.readUTF())
+        assertEquals(0, inner.available())
+    }
+
+    @Test
     fun `each message gets a new id so TAB does not drop it as a duplicate`() {
         val uuid = UUID.randomUUID()
         val ids = (1..20).map { DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(TabGhostCleaner.playerQuit(uuid)))).readInt() }

@@ -48,7 +48,7 @@ class SyncServiceIntegrationTest {
         val connector = RedisConnector(config.redis)
         val kicked = CopyOnWriteArrayList<UUID>()
         val kickMessages = CopyOnWriteArrayList<String>()
-        val service: SyncService = SyncService(config, registry, connector, LoggerFactory.getLogger("proxy-$id"), "test") { uuid, messageKey ->
+        val service: SyncService = SyncService(config, registry, connector, LoggerFactory.getLogger("proxy-$id"), "test", TAB_RELOAD_DELAY_MS) { uuid, messageKey ->
             // Velocity 에서는 player.disconnect() → DisconnectEvent → onQuit 순서로 이어진다.
             kicked += uuid
             kickMessages += messageKey
@@ -73,9 +73,12 @@ class SyncServiceIntegrationTest {
 
     private val nodes = CopyOnWriteArrayList<Node>()
 
-    /** TAB 채널로 나간 PlayerQuit 의 대상 UUID 를 모은다. */
+    /** TAB 채널로 나간 PlayerQuit 의 대상 UUID 와 LoadRequest 수를 모은다. */
     private inner class TabQuitCapture : AutoCloseable {
         val quits = CopyOnWriteArrayList<UUID>()
+
+        /** LoadRequest 가 올 때마다 그때까지의 [quits] 수 */
+        val loadRequests = CopyOnWriteArrayList<Int>()
         private val listener = object : JedisPubSub() {
             override fun onMessage(channel: String, message: String) {
                 val outer = DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(message)))
@@ -83,7 +86,10 @@ class SyncServiceIntegrationTest {
                 outer.readInt()
                 val inner = DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(outer.readUTF())))
                 inner.readUTF()
-                if (inner.readUTF() == "PlayerQuit") quits += UUID(inner.readLong(), inner.readLong())
+                when (inner.readUTF()) {
+                    "PlayerQuit" -> quits += UUID(inner.readLong(), inner.readLong())
+                    "LoadRequest" -> loadRequests += quits.size
+                }
             }
         }
         private val thread = Thread { Jedis("127.0.0.1", port).use { it.subscribe(listener, TAB_CHANNEL) } }.apply { start() }
@@ -264,6 +270,7 @@ class SyncServiceIntegrationTest {
         Jedis("127.0.0.1", port).use { it.flushAll() }
         eventually(timeoutMs = 3000) { a.count() == 0 } // a 는 b 를 잠깐 잃는다
         eventually(timeoutMs = 8000) { a.count() == 3 } // b 가 다시 기록하면 돌아온다
+        Thread.sleep(3500) // 미뤄 둔 TAB 정리가 다시 확인되는 시점(proxy-timeout 의 두 배)을 지난다
 
         Jedis("127.0.0.1", port).use { assertTrue(it.keys("vpstest:tab-quit:*").isEmpty(), "살아 있는 플레이어를 TAB 에서 지우면 안 됩니다") }
     }
@@ -488,11 +495,58 @@ class SyncServiceIntegrationTest {
         eventually(timeoutMs = 5000) { b.count() == 3 }
 
         // Redis 가 비어서 돌아온 직후 서로가 잠깐 사라져 보였지만, 살아 있는 플레이어를 TAB 에서 지우면 안 된다.
-        Thread.sleep(1000)
+        // 미뤄 둔 TAB 정리가 다시 확인되는 시점(proxy-timeout 의 두 배)도 지나서 본다.
+        Thread.sleep(3500)
         Jedis("127.0.0.1", port).use { assertTrue(it.keys("vpstest:tab-quit:*").isEmpty(), "TAB 정리가 실행되면 안 됩니다") }
     }
 
+    @Test
+    fun `players who quit while Redis was down are removed from TAB after it recovers, live players are not`() {
+        val a = node("a")
+        val b = node("b")
+        listOf("stays", "leaves").forEach { a.join(it) }
+        eventually { b.count() == 2 }
+
+        redis.stop()
+        a.service.onQuit(uuidOf("leaves"))
+        eventually(timeoutMs = 4000) { !b.service.isHealthy() }
+        redis.start()
+
+        TabQuitCapture().use { tab ->
+            eventually(timeoutMs = 15_000, message = { "quits=${tab.quits}" }) { tab.quits.isNotEmpty() }
+            Thread.sleep(2000)
+            assertEquals(listOf(uuidOf("leaves")), tab.quits.toList())
+            assertEquals(1, b.count())
+        }
+    }
+
+    @Test
+    fun `a proxy that lost Redis asks TAB once to share live players again`() = TcpRelay(port).use { relay ->
+        TabQuitCapture().use { tab ->
+            val a = node("a", redisPort = relay.port)
+            val b = node("b")
+            repeat(3) { a.join("a$it") }
+            eventually { b.count() == 3 }
+            Thread.sleep(TAB_RELOAD_DELAY_MS + 1000)
+            assertTrue(tab.loadRequests.isEmpty(), "평소에는 보내지 않아야 합니다")
+
+            relay.cut = true
+            // b 에는 a 가 꺼진 것과 똑같이 보인다. a 의 플레이어는 그대로 접속해 있다.
+            eventually(timeoutMs = 8000, message = { "quits=${tab.quits}" }) { tab.quits.size == 3 }
+            relay.cut = false
+            eventually(timeoutMs = 8000) { b.count() == 3 }
+
+            eventually(timeoutMs = 8000, message = { "LoadRequest 가 없습니다" }) { tab.loadRequests.isNotEmpty() }
+            Thread.sleep(TAB_RELOAD_DELAY_MS + 1000)
+            assertEquals(listOf(3), tab.loadRequests.toList(), "퇴장 알림이 모두 나간 뒤 한 번만 보내야 합니다")
+            assertEquals(3, tab.quits.size)
+        }
+    }
+
     companion object {
+        /** 테스트가 빨리 끝나도록 실제 값(10초)보다 짧게 잡는다. */
+        private const val TAB_RELOAD_DELAY_MS = 2000L
+
         private val port = freePort()
         private lateinit var redis: RedisServer
 

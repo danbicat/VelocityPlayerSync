@@ -15,6 +15,8 @@ import java.util.concurrent.ThreadLocalRandom
  *
  * 형식 (TAB 6.x, delivery4j RedisBroker 로 확인):
  *   PUBLISH <channel> base64( int 메시지ID, int 줄수=1, UTF base64( UTF 보낸프록시UUID, UTF "PlayerQuit", long, long ) )
+ * 살아 있는 플레이어까지 지워졌을 때는 [loadRequest] 로 모든 TAB 이 자기 접속자를 다시 알리게 해 되돌린다.
+ *
  * TAB 은 모르는 플레이어의 퇴장을 디버그 로그로만 남기므로 중복으로 보내도 문제없다.
  */
 object TabGhostCleaner {
@@ -23,11 +25,20 @@ object TabGhostCleaner {
     private val senderId = UUID.randomUUID().toString()
 
     fun playerQuit(uuid: UUID): String {
-        val inner = bytes { out ->
-            out.writeUTF(senderId)
-            out.writeUTF("PlayerQuit")
+        return message("PlayerQuit") { out ->
             out.writeLong(uuid.mostSignificantBits)
             out.writeLong(uuid.leastSignificantBits)
+        }
+    }
+
+    /** TAB 이 켜질 때 보내는 것과 같은 요청(내용 없음). 받은 TAB 은 자기 접속자 전부를 다시 알리고, 이미 아는 플레이어는 무시한다. */
+    fun loadRequest(): String = message("LoadRequest") {}
+
+    private inline fun message(action: String, writeBody: (DataOutputStream) -> Unit): String {
+        val inner = bytes { out ->
+            out.writeUTF(senderId)
+            out.writeUTF(action)
+            writeBody(out)
         }
         val outer = bytes { out ->
             // delivery4j 가 최근 ID 를 기억해 중복을 거르므로 매번 다른 값을 쓴다.
